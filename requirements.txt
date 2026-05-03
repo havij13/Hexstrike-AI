@@ -10,9 +10,17 @@
 # CORE FRAMEWORK DEPENDENCIES (ACTUALLY USED)
 # ============================================================================
 flask>=2.3.0,<4.0.0             # Web framework for API server (flask import)
+flask-cors>=4.0.0,<5.0.0        # CORS support for API endpoints
 requests>=2.31.0,<3.0.0         # HTTP library (requests import)
 psutil>=5.9.0,<6.0.0            # System utilities (psutil import)
 fastmcp>=0.2.0,<1.0.0           # MCP framework (from mcp.server.fastmcp import FastMCP)
+
+# ============================================================================
+# AUTHENTICATION & AUTHORIZATION (AUTH0 INTEGRATION)
+# ============================================================================
+authlib>=1.2.0,<2.0.0           # OAuth 2.0 and OpenID Connect client
+python-jose[cryptography]>=3.3.0,<4.0.0  # JWT token handling
+PyJWT>=2.8.0,<3.0.0             # JWT token validation
 
 # ============================================================================
 # WEB SCRAPING & AUTOMATION (ACTUALLY USED)
@@ -25,6 +33,12 @@ webdriver-manager>=4.0.0,<5.0.0 # ChromeDriver management (referenced in code)
 # ASYNC & NETWORKING (ACTUALLY USED)
 # ============================================================================
 aiohttp>=3.8.0,<4.0.0           # Async HTTP (aiohttp import)
+
+# ============================================================================
+# MONITORING & OBSERVABILITY (GRAFANA INFRASTRUCTURE)
+# ============================================================================
+prometheus-client>=0.17.0,<1.0.0  # Prometheus metrics collection
+grafana-api>=1.0.3,<2.0.0       # Grafana API client for setup automation
 
 # ============================================================================
 # PROXY & TESTING (ACTUALLY USED)
@@ -82,3 +96,14 @@ bcrypt==4.0.1                   # Pin bcrypt version for passlib compatibility (
 # 5. Browser Agent requires Chrome/Chromium and ChromeDriver installation
 #
 # For complete installation instructions and setup guides, see README.md
+
+# ============================================================================
+# AI/LLM INTEGRATION (v7.0 - Enhanced Intelligence)
+# ============================================================================
+openai>=1.10.0,<2.0.0              # OpenAI GPT-4 API
+langchain>=0.1.0,<1.0.0            # LangChain framework for agentic AI
+langchain-openai>=0.0.5,<1.0.0     # LangChain OpenAI integration
+langchain-community>=0.0.20,<1.0.0 # Community integrations
+chromadb>=0.4.22,<1.0.0            # Vector database for RAG
+tiktoken>=0.5.2,<1.0.0             # Token counting for OpenAI
+tenacity>=8.2.3,<9.0.0             # Retry logic for API calls

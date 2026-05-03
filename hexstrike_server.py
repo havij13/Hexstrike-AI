@@ -39,7 +39,7 @@ import shutil
 import venv
 import zipfile
 from pathlib import Path
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, render_template, send_from_directory
 import psutil
 import signal
 import requests
@@ -60,10 +60,6 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
-import mitmproxy
-from mitmproxy import http as mitmhttp
-from mitmproxy.tools.dump import DumpMaster
-from mitmproxy.options import Options as MitmOptions
 
 # ============================================================================
 # LOGGING CONFIGURATION (MUST BE FIRST)
@@ -94,9 +90,40 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 app.config['JSON_SORT_KEYS'] = False
 
+# Configure CORS for frontend access
+try:
+    from flask_cors import CORS
+    
+    # Get CORS origins from environment or use defaults
+    cors_origins = os.environ.get('CORS_ORIGINS', 
+        'http://localhost:3000,https://localhost:3000,https://hexstrike-ai-fe.netlify.app,https://hexstrike-ai.quantumworld').split(',')
+    
+    CORS(app, 
+         origins=[origin.strip() for origin in cors_origins],
+         methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
+         allow_headers=['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token', 'X-API-Key'],
+         expose_headers=['X-Total-Count', 'X-Page-Count', 'X-Rate-Limit-Remaining', 'X-API-Version'],
+         supports_credentials=True,
+         max_age=86400)
+    
+    logger.info(f"✅ CORS configured with origins: {cors_origins}")
+except ImportError:
+    logger.warning("⚠️  Flask-CORS not installed. CORS headers will not be set.")
+    print("⚠️  Flask-CORS not installed. Install with: pip install Flask-CORS")
+
+# 導入並註冊 API 藍圖
+try:
+    from api import api_bp
+    app.register_blueprint(api_bp)
+    print("✅ API Blueprint registered successfully")
+except ImportError as e:
+    print(f"⚠️  API Blueprint import failed: {e}")
+    print("Continuing with legacy API endpoints...")
+
 # API Configuration
-API_PORT = int(os.environ.get('HEXSTRIKE_PORT', 8888))
-API_HOST = os.environ.get('HEXSTRIKE_HOST', '127.0.0.1')
+# 支援 Render 的標準 PORT 環境變數，並向後兼容 HEXSTRIKE_PORT
+API_PORT = int(os.environ.get('PORT', os.environ.get('HEXSTRIKE_PORT', '8888')))
+API_HOST = os.environ.get('HEXSTRIKE_HOST', '0.0.0.0')
 
 # ============================================================================
 # MODERN VISUAL ENGINE (v2.0 ENHANCEMENT)
@@ -8633,13 +8660,14 @@ cve_intelligence = CVEIntelligenceManager()
 exploit_generator = AIExploitGenerator()
 vulnerability_correlator = VulnerabilityCorrelator()
 
-def execute_command(command: str, use_cache: bool = True) -> Dict[str, Any]:
+def execute_command(command: str, use_cache: bool = True, timeout: int = None) -> Dict[str, Any]:
     """
     Execute a shell command with enhanced features
 
     Args:
         command: The command to execute
         use_cache: Whether to use caching for this command
+        timeout: Command timeout in seconds (None uses default)
 
     Returns:
         A dictionary containing the stdout, stderr, return code, and metadata
@@ -8651,8 +8679,11 @@ def execute_command(command: str, use_cache: bool = True) -> Dict[str, Any]:
         if cached_result:
             return cached_result
 
-    # Execute command
-    executor = EnhancedCommandExecutor(command)
+    # Execute command with optional timeout
+    if timeout:
+        executor = EnhancedCommandExecutor(command, timeout=timeout)
+    else:
+        executor = EnhancedCommandExecutor(command)
     result = executor.execute()
 
     # Cache successful results
@@ -9020,9 +9051,43 @@ file_manager = FileOperationsManager()
 
 # API Routes
 
-@app.route("/health", methods=["GET"])
-def health_check():
-    """Health check endpoint with comprehensive tool detection"""
+@app.route("/", methods=["GET", "HEAD"])
+def dashboard():
+    """Serve the main dashboard interface or simple health check"""
+    # HEAD 請求（Render 健康檢查）
+    if request.method == "HEAD":
+        return "", 200
+    
+    # 非 HTML 請求返回簡單 JSON（極快）
+    if 'text/html' not in request.headers.get('Accept', ''):
+        return jsonify({"status": "ok"}), 200
+    
+    # HTML 請求返回頁面
+    try:
+        return render_template('index.html')
+    except:
+        # 如果模板失敗，返回簡單響應
+        return jsonify({"status": "ok", "service": "HexStrike AI"}), 200
+
+@app.route("/static/<path:filename>")
+def static_files(filename):
+    """Serve static files"""
+    return send_from_directory('static', filename)
+
+@app.route("/health", methods=["GET", "HEAD"])
+def health_quick():
+    """Ultra-fast health check for deployment systems (Render, Docker, K8s)"""
+    # HEAD 請求立即返回（最快）
+    if request.method == "HEAD":
+        return "", 200
+    
+    # GET 請求返回最小 JSON（< 5ms）
+    return '{"status":"ok"}', 200, {'Content-Type': 'application/json'}
+
+@app.route("/health/detailed", methods=["GET"])
+@app.route("/health/full", methods=["GET"])
+def health_check_full():
+    """Comprehensive health check endpoint with full tool detection (slow, use /health for quick check)"""
 
     essential_tools = [
         "nmap", "gobuster", "dirb", "nikto", "sqlmap", "hydra", "john", "hashcat"
@@ -9132,6 +9197,105 @@ def health_check():
         "cache_stats": cache.get_stats(),
         "telemetry": telemetry.get_stats(),
         "uptime": time.time() - telemetry.stats["start_time"]
+    })
+
+@app.route("/api/tools/status", methods=["GET"])
+def get_tools_status_detailed():
+    """Get detailed status and version information for critical security tools"""
+    
+    def check_tool_version(tool_name, version_flag="--version"):
+        """Check if tool is available and get its version"""
+        try:
+            result = execute_command(f"which {tool_name}", use_cache=True, timeout=5)
+            if not result.get("success"):
+                return {"installed": False, "version": None, "path": None}
+            
+            path = result.get("stdout", "").strip()
+            
+            # Try to get version
+            version_result = execute_command(f"{tool_name} {version_flag}", use_cache=True, timeout=5)
+            version_output = version_result.get("stdout", "") + version_result.get("stderr", "")
+            
+            # Extract version from output (simple extraction)
+            version = "unknown"
+            if version_output:
+                lines = version_output.split('\n')
+                if lines:
+                    version = lines[0][:100]  # First line, max 100 chars
+            
+            return {
+                "installed": True,
+                "version": version,
+                "path": path
+            }
+        except Exception as e:
+            return {"installed": False, "version": None, "path": None, "error": str(e)}
+    
+    # Critical tools to check
+    critical_tools = {
+        "nmap": {"version_flag": "--version"},
+        "rustscan": {"version_flag": "--version"},
+        "masscan": {"version_flag": "--version"},
+        "autorecon": {"version_flag": "--version"},
+        "gobuster": {"version_flag": "version"},
+        "dalfox": {"version_flag": "version"},
+        "nuclei": {"version_flag": "-version"},
+        "sqlmap": {"version_flag": "--version"},
+        "wpscan": {"version_flag": "--version"},
+        "amass": {"version_flag": "version"},
+        "subfinder": {"version_flag": "-version"},
+        "feroxbuster": {"version_flag": "--version"},
+        "hydra": {"version_flag": "-h"},
+        "john": {"version_flag": "--version"},
+        "hashcat": {"version_flag": "--version"},
+    }
+    
+    tools_status = {}
+    for tool, config in critical_tools.items():
+        tools_status[tool] = check_tool_version(tool, config["version_flag"])
+    
+    # Count available tools
+    available_count = sum(1 for status in tools_status.values() if status["installed"])
+    total_count = len(critical_tools)
+    
+    return jsonify({
+        "status": "success",
+        "timestamp": datetime.now().isoformat(),
+        "tools": tools_status,
+        "summary": {
+            "total": total_count,
+            "available": available_count,
+            "missing": total_count - available_count,
+            "availability_percentage": round((available_count / total_count) * 100, 2)
+        },
+        "server_version": "6.0.0",
+        "environment": "production" if not os.environ.get("DEBUG") else "development"
+    })
+
+@app.route("/api/tools/count", methods=["GET"])
+def get_tool_count():
+    """Get tool count and AI agent information"""
+    tools = {
+        "network": ["nmap", "rustscan", "masscan", "autorecon", "nbtscan", "arp-scan"],
+        "web": ["gobuster", "feroxbuster", "ffuf", "dirsearch", "katana", "httpx", "wafw00f"],
+        "vuln_scanning": ["nuclei", "wpscan", "nikto"],
+        "auth": ["hydra", "john", "hashcat", "medusa"],
+        "binary": ["ghidra", "radare2", "gdb", "binwalk", "checksec"],
+        "forensics": ["volatility3", "steghide", "foremost", "exiftool", "autopsy"],
+        "cloud": ["prowler", "trivy", "kube-hunter", "scout-suite"],
+        "osint": ["amass", "subfinder", "fierce", "theharvester", "sherlock"],
+        "exploitation": ["metasploit", "searchsploit"],
+        "database": ["sqlmap"],
+        "recon": ["enum4linux-ng", "responder"],
+    }
+    
+    total = sum(len(v) for v in tools.values())
+    
+    return jsonify({
+        "total_tools": total,
+        "categories": tools,
+        "ai_agents": 12,  # AI intelligence agents
+        "version": "6.0.0"
     })
 
 @app.route("/api/command", methods=["POST"])
@@ -10092,6 +10256,95 @@ def detect_technologies():
         return jsonify({"error": f"Server error: {str(e)}"}), 500
 
 # ============================================================================
+# LLM ENHANCED INTELLIGENCE API ENDPOINTS (v7.0)
+# ============================================================================
+
+@app.route('/api/intelligence/llm-enhanced-scan', methods=['POST'])
+def llm_enhanced_scan():
+    """LLM 增強智能掃描"""
+    try:
+        from core.llm_engine import LLMEnhancedDecisionEngine
+        
+        data = request.get_json()
+        if not data or 'target' not in data:
+            return jsonify({"error": "Target is required"}), 400
+            
+        target = data.get('target')
+        objective = data.get('objective', 'comprehensive')
+        
+        logger.info(f"🤖 Starting LLM-enhanced scan for {target}")
+        
+        # 初始化 LLM 引擎
+        llm_engine = LLMEnhancedDecisionEngine()
+        
+        # 分析目標
+        profile = llm_engine.analyze_target(target)
+        
+        # 使用 LLM 建立攻擊鏈
+        attack_chain = llm_engine.create_intelligent_attack_chain(profile, objective)
+        
+        return jsonify({
+            "success": True,
+            "profile": profile.to_dict(),
+            "attack_chain": attack_chain.to_dict(),
+            "llm_enabled": llm_engine.llm_enabled,
+            "message": "LLM-enhanced analysis completed successfully"
+        })
+        
+    except ImportError as e:
+        logger.error(f"💥 LLM dependencies not available: {str(e)}")
+        return jsonify({
+            "error": "LLM functionality not available. Please install required dependencies.",
+            "missing_deps": "openai, langchain, langchain-openai, langchain-community"
+        }), 503
+        
+    except Exception as e:
+        logger.error(f"💥 Error in LLM-enhanced scan: {str(e)}")
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
+
+@app.route('/api/intelligence/rag-search', methods=['POST'])
+def rag_knowledge_search():
+    """RAG 知識庫搜尋"""
+    try:
+        from core.rag_knowledge_base import SecurityKnowledgeBase
+        
+        data = request.get_json()
+        if not data or 'query' not in data:
+            return jsonify({"error": "Query is required"}), 400
+        
+        query = data.get('query')
+        k = data.get('k', 5)  # 返回結果數量
+        
+        logger.info(f"🔍 RAG knowledge search: {query}")
+        
+        kb = SecurityKnowledgeBase()
+        results = kb.search_similar_vulnerabilities(query, k=k)
+        
+        return jsonify({
+            "success": True,
+            "query": query,
+            "results": [
+                {
+                    "content": doc.page_content,
+                    "metadata": doc.metadata
+                }
+                for doc in results
+            ],
+            "count": len(results)
+        })
+        
+    except ImportError as e:
+        logger.error(f"💥 RAG dependencies not available: {str(e)}")
+        return jsonify({
+            "error": "RAG functionality not available. Please install required dependencies.",
+            "missing_deps": "langchain-community, chromadb"
+        }), 503
+        
+    except Exception as e:
+        logger.error(f"💥 Error in RAG search: {str(e)}")
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
+
+# ============================================================================
 # BUG BOUNTY HUNTING WORKFLOW API ENDPOINTS
 # ============================================================================
 
@@ -10324,6 +10577,16 @@ def create_comprehensive_bugbounty_assessment():
 # SECURITY TOOLS API ENDPOINTS
 # ============================================================================
 
+# Scan type mapping for semantic names
+# 注意：避免使用需要 root/CAP_NET_RAW 的選項（-sS, -O）
+SCAN_TYPE_MAPPING = {
+    "quick": "-F -sT",  # Fast scan top 100 ports (TCP connect)
+    "comprehensive": "-sV -sC -sT -T4",  # Service detection, scripts (無 OS detection)
+    "stealth": "-sT -T2",  # TCP connect scan 慢速（替代 -sS SYN scan）
+    "udp": "-sU",  # UDP scan（可能仍需要權限）
+    "aggressive": "-sV -sC -T4 -sT",  # 積極掃描（無 -A 的 OS detection）
+}
+
 @app.route("/api/tools/nmap", methods=["POST"])
 def nmap():
     """Execute nmap scan with enhanced logging, caching, and intelligent error handling"""
@@ -10341,10 +10604,24 @@ def nmap():
                 "error": "Target parameter is required"
             }), 400
 
-        command = f"nmap {scan_type}"
+        # Check if scan_type is a semantic name and map it
+        if scan_type in SCAN_TYPE_MAPPING:
+            nmap_options = SCAN_TYPE_MAPPING[scan_type]
+            logger.info(f"🔍 Mapping semantic scan type '{scan_type}' to '{nmap_options}'")
+        else:
+            # Use scan_type as-is (raw nmap parameters)
+            nmap_options = scan_type
 
-        if ports:
-            command += f" -p {ports}"
+        # Handle ports parameter - if scan_type is "quick" and uses -F, don't add -p
+        # because -F already scans top 100 ports
+        if ports and scan_type == "quick" and "-F" in nmap_options:
+            # If user wants specific ports with quick scan, remove -F and just use -sT
+            nmap_options = "-sT"  # TCP connect scan without fast flag
+            command = f"nmap {nmap_options} -p {ports}"
+        else:
+            command = f"nmap {nmap_options}"
+            if ports:
+                command += f" -p {ports}"
 
         if additional_args:
             command += f" {additional_args}"
@@ -10379,7 +10656,7 @@ def gobuster():
     """Execute gobuster with enhanced logging and intelligent error handling"""
     try:
         params = request.json
-        url = params.get("url", "")
+        url = params.get("url") or params.get("target", "")
         mode = params.get("mode", "dir")
         wordlist = params.get("wordlist", "/usr/share/wordlists/dirb/common.txt")
         additional_args = params.get("additional_args", "")
@@ -10388,7 +10665,7 @@ def gobuster():
         if not url:
             logger.warning("🌐 Gobuster called without URL parameter")
             return jsonify({
-                "error": "URL parameter is required"
+                "error": "URL or target parameter is required"
             }), 400
 
         # Validate mode
@@ -10398,7 +10675,25 @@ def gobuster():
                 "error": f"Invalid mode: {mode}. Must be one of: dir, dns, fuzz, vhost"
             }), 400
 
-        command = f"gobuster {mode} -u {url} -w {wordlist}"
+        # If wordlist is just a name (not a full path), add the standard path
+        if wordlist and "/" not in wordlist:
+            # 避免雙重 .txt 副檔名
+            if not wordlist.endswith('.txt'):
+                wordlist = f"/usr/share/wordlists/dirb/{wordlist}.txt"
+            else:
+                wordlist = f"/usr/share/wordlists/dirb/{wordlist}"
+            logger.info(f"📁 Expanded wordlist to: {wordlist}")
+
+        # 根據模式使用不同的參數
+        if mode == "dns":
+            # DNS 模式使用 -d 或 --domain 而非 -u
+            command = f"gobuster {mode} -d {url} -w {wordlist}"
+        elif mode == "vhost" or mode == "dir" or mode == "fuzz":
+            # VHOST, DIR, FUZZ 模式使用 -u
+            command = f"gobuster {mode} -u {url} -w {wordlist}"
+        else:
+            # 預設使用 -u
+            command = f"gobuster {mode} -u {url} -w {wordlist}"
 
         if additional_args:
             command += f" {additional_args}"
@@ -11015,12 +11310,18 @@ def nikto():
 
 @app.route("/api/tools/sqlmap", methods=["POST"])
 def sqlmap():
-    """Execute sqlmap with enhanced logging"""
+    """Execute sqlmap with enhanced logging and intelligent output parsing"""
     try:
         params = request.json
         url = params.get("url", "")
         data = params.get("data", "")
+        method = params.get("method", "GET")
+        level = params.get("level", "1")
+        risk = params.get("risk", "1")
         additional_args = params.get("additional_args", "")
+        
+        # 新增：是否返回解析後的結果
+        parse_output = params.get("parse_output", True)
 
         if not url:
             logger.warning("🎯 SQLMap called without URL parameter")
@@ -11028,18 +11329,107 @@ def sqlmap():
                 "error": "URL parameter is required"
             }), 400
 
-        command = f"sqlmap -u {url} --batch"
-
+        # 建構 SQLMap 命令（批次模式，避免互動提示）
+        command = f"sqlmap -u {url}"
+        
+        # 批次模式參數（關鍵！避免所有互動提示）
+        command += " --batch"                    # 永不詢問用戶輸入
+        command += " --flush-session"            # 清除之前的會話
+        command += " --fresh-queries"            # 忽略之前的查詢結果
+        command += " --answers='quit=N,follow=Y,continue=Y'"  # 自動回答常見問題
+        
+        # 測試參數
+        command += f" --level={level}"
+        command += f" --risk={risk}"
+        
+        # HTTP 方法
+        if method and method.upper() != "GET":
+            command += f" --method={method}"
+        
+        # POST 數據
         if data:
             command += f" --data=\"{data}\""
-
+        
+        # 輸出控制（減少冗長輸出）
+        command += " --output-dir=/tmp/sqlmap"   # 指定輸出目錄
+        
+        # 額外參數
         if additional_args:
             command += f" {additional_args}"
 
-        logger.info(f"💉 Starting SQLMap scan: {url}")
+        logger.info(f"💉 Starting SQLMap scan: {url} (level={level}, risk={risk})")
         result = execute_command(command)
+        
+        # 解析輸出（如果啟用）
+        if parse_output and result.get("success"):
+            try:
+                # 導入解析器（使用相對導入）
+                from tools.parsers.sqlmap_parser import parse_sqlmap_output
+                
+                # 解析輸出
+                parsed = parse_sqlmap_output(
+                    result.get("stdout", ""),
+                    result.get("stderr", ""),
+                    result.get("return_code", 0)
+                )
+                
+                # 建構標準化響應
+                standardized_response = {
+                    # 基本資訊
+                    "success": result["success"],
+                    "tool": "sqlmap",
+                    "target": url,
+                    "timestamp": datetime.now().isoformat(),
+                    "execution_time": result.get("execution_time", 0),
+                    
+                    # 結果摘要（前端友善）
+                    "summary": parsed["test_summary"],
+                    
+                    # 詳細發現
+                    "findings": parsed["findings"],
+                    
+                    # 技術細節
+                    "details": {
+                        "vulnerable": parsed["vulnerable"],
+                        "dbms": parsed["dbms"],
+                        "injection_points": parsed["injection_points"],
+                        "injection_types": parsed["injection_types"],
+                        "waf_detected": parsed["waf_detected"],
+                        "techniques_used": parsed["techniques_used"]
+                    },
+                    
+                    # 元數據
+                    "metadata": {
+                        "parameters_used": {
+                            "level": level,
+                            "risk": risk,
+                            "method": method
+                        },
+                        "warnings": parsed["warnings"],
+                        "recommendations": parsed["recommendations"]
+                    },
+                    
+                    # 原始輸出（可選，供進階用戶）
+                    "raw_output": {
+                        "stdout": result.get("stdout", ""),
+                        "stderr": result.get("stderr", ""),
+                        "return_code": result.get("return_code", 0),
+                        "available": True
+                    }
+                }
+                
+                logger.info(f"📊 SQLMap scan completed: {parsed['test_summary']['brief']}")
+                return jsonify(standardized_response)
+                
+            except Exception as parse_error:
+                logger.warning(f"⚠️ Failed to parse SQLMap output: {str(parse_error)}")
+                # 解析失敗時返回原始結果
+                result["parse_error"] = str(parse_error)
+                result["parsed"] = False
+                
         logger.info(f"📊 SQLMap scan completed for {url}")
         return jsonify(result)
+        
     except Exception as e:
         logger.error(f"💥 Error in sqlmap endpoint: {str(e)}")
         return jsonify({
@@ -11092,7 +11482,7 @@ def metasploit():
 
 @app.route("/api/tools/hydra", methods=["POST"])
 def hydra():
-    """Execute hydra with enhanced logging"""
+    """Execute hydra with enhanced logging and intelligent output parsing"""
     try:
         params = request.json
         target = params.get("target", "")
@@ -11102,6 +11492,9 @@ def hydra():
         password = params.get("password", "")
         password_file = params.get("password_file", "")
         additional_args = params.get("additional_args", "")
+        
+        # 新增：是否返回解析後的結果
+        parse_output = params.get("parse_output", True)
 
         if not target or not service:
             logger.warning("🎯 Hydra called without target or service parameter")
@@ -11115,7 +11508,14 @@ def hydra():
                 "error": "Username/username_file and password/password_file are required"
             }), 400
 
-        command = f"hydra -t 4"
+        # 建構 Hydra 命令（批次模式，避免互動提示）
+        command = "hydra"
+        
+        # 批次模式參數（關鍵！避免互動提示）
+        command += " -f"  # 找到第一個密碼後停止
+        command += " -V"  # 詳細輸出但不互動
+        command += " -t 4"  # 4 個並發連接
+        command += " -o /tmp/hydra_output.txt"  # 輸出到文件
 
         if username:
             command += f" -l {username}"
@@ -11134,8 +11534,71 @@ def hydra():
 
         logger.info(f"🔑 Starting Hydra attack: {target}:{service}")
         result = execute_command(command)
+        
+        # 解析輸出（如果啟用）
+        if parse_output and result.get("success"):
+            try:
+                # 導入解析器（使用相對導入）
+                from tools.parsers.hydra_parser import parse_hydra_output
+                
+                # 解析輸出
+                parsed = parse_hydra_output(
+                    result.get("stdout", ""),
+                    result.get("stderr", ""),
+                    result.get("return_code", 0)
+                )
+                
+                # 建構標準化響應
+                standardized_response = {
+                    # 基本資訊
+                    "success": result["success"],
+                    "tool": "hydra",
+                    "target": f"{target}:{service}",
+                    "timestamp": datetime.now().isoformat(),
+                    "execution_time": result.get("execution_time", 0),
+                    
+                    # 結果摘要（前端友善）
+                    "summary": parsed["test_summary"],
+                    
+                    # 詳細發現
+                    "findings": parsed["findings"],
+                    
+                    # 技術細節
+                    "details": parsed.get("details", {}),
+                    
+                    # 元數據
+                    "metadata": {
+                        "parameters_used": {
+                            "target": target,
+                            "service": service,
+                            "username": username if username else "from_file",
+                            "password": "***" if password else "from_file"
+                        },
+                        "warnings": parsed["warnings"],
+                        "recommendations": parsed["recommendations"]
+                    },
+                    
+                    # 原始輸出（可選，供進階用戶）
+                    "raw_output": {
+                        "stdout": result.get("stdout", ""),
+                        "stderr": result.get("stderr", ""),
+                        "return_code": result.get("return_code", 0),
+                        "available": True
+                    }
+                }
+                
+                logger.info(f"📊 Hydra attack completed: {parsed['test_summary']['brief']}")
+                return jsonify(standardized_response)
+                
+            except Exception as parse_error:
+                logger.warning(f"⚠️ Failed to parse Hydra output: {str(parse_error)}")
+                # 解析失敗時返回原始結果
+                result["parse_error"] = str(parse_error)
+                result["parsed"] = False
+        
         logger.info(f"📊 Hydra attack completed for {target}")
         return jsonify(result)
+        
     except Exception as e:
         logger.error(f"💥 Error in hydra endpoint: {str(e)}")
         return jsonify({
@@ -11144,13 +11607,17 @@ def hydra():
 
 @app.route("/api/tools/john", methods=["POST"])
 def john():
-    """Execute john with enhanced logging"""
+    """Execute john with enhanced logging and intelligent output parsing"""
     try:
         params = request.json
         hash_file = params.get("hash_file", "")
         wordlist = params.get("wordlist", "/usr/share/wordlists/rockyou.txt")
         format_type = params.get("format", "")
         additional_args = params.get("additional_args", "")
+        
+        # 新增：是否返回解析後的結果
+        parse_output = params.get("parse_output", True)
+        pot_file = params.get("pot_file", "/tmp/john.pot")
 
         if not hash_file:
             logger.warning("🔐 John called without hash_file parameter")
@@ -11158,7 +11625,12 @@ def john():
                 "error": "Hash file parameter is required"
             }), 400
 
-        command = f"john"
+        # 建構 John 命令（優化輸出和性能）
+        command = "john"
+        
+        # 批次模式參數（關鍵！避免進度覆蓋和混亂輸出）
+        command += f" --pot={pot_file}"  # 指定 pot 文件位置
+        command += f" --session=/tmp/john_session"  # 指定會話文件
 
         if format_type:
             command += f" --format={format_type}"
@@ -11173,8 +11645,72 @@ def john():
 
         logger.info(f"🔐 Starting John the Ripper: {hash_file}")
         result = execute_command(command)
+        
+        # 解析輸出（如果啟用）
+        if parse_output and result.get("success"):
+            try:
+                # 導入解析器（使用相對導入）
+                from tools.parsers.john_parser import parse_john_output
+                
+                # 解析輸出
+                parsed = parse_john_output(
+                    result.get("stdout", ""),
+                    result.get("stderr", ""),
+                    result.get("return_code", 0),
+                    pot_file=pot_file
+                )
+                
+                # 建構標準化響應
+                standardized_response = {
+                    # 基本資訊
+                    "success": result["success"],
+                    "tool": "john",
+                    "target": hash_file,
+                    "timestamp": datetime.now().isoformat(),
+                    "execution_time": result.get("execution_time", 0),
+                    
+                    # 結果摘要（前端友善）
+                    "summary": parsed["test_summary"],
+                    
+                    # 詳細發現
+                    "findings": parsed["findings"],
+                    
+                    # 技術細節
+                    "details": parsed.get("details", {}),
+                    
+                    # 元數據
+                    "metadata": {
+                        "parameters_used": {
+                            "hash_file": hash_file,
+                            "wordlist": wordlist,
+                            "format": format_type if format_type else "auto-detect",
+                            "pot_file": pot_file
+                        },
+                        "warnings": parsed["warnings"],
+                        "recommendations": parsed["recommendations"]
+                    },
+                    
+                    # 原始輸出（可選，供進階用戶）
+                    "raw_output": {
+                        "stdout": result.get("stdout", ""),
+                        "stderr": result.get("stderr", ""),
+                        "return_code": result.get("return_code", 0),
+                        "available": True
+                    }
+                }
+                
+                logger.info(f"📊 John completed: {parsed['test_summary']['brief']}")
+                return jsonify(standardized_response)
+                
+            except Exception as parse_error:
+                logger.warning(f"⚠️ Failed to parse John output: {str(parse_error)}")
+                # 解析失敗時返回原始結果
+                result["parse_error"] = str(parse_error)
+                result["parsed"] = False
+        
         logger.info(f"📊 John the Ripper completed")
         return jsonify(result)
+        
     except Exception as e:
         logger.error(f"💥 Error in john endpoint: {str(e)}")
         return jsonify({
@@ -11188,6 +11724,7 @@ def wpscan():
         params = request.json
         url = params.get("url", "")
         additional_args = params.get("additional_args", "")
+        timeout = params.get("timeout", 600)  # 預設 10 分鐘（從 5 分鐘增加）
 
         if not url:
             logger.warning("🌐 WPScan called without URL parameter")
@@ -11195,13 +11732,13 @@ def wpscan():
                 "error": "URL parameter is required"
             }), 400
 
-        command = f"wpscan --url {url}"
+        command = f"wpscan --url {url} --request-timeout 120 --connect-timeout 30"
 
         if additional_args:
             command += f" {additional_args}"
 
-        logger.info(f"🔍 Starting WPScan: {url}")
-        result = execute_command(command)
+        logger.info(f"🔍 Starting WPScan: {url} (timeout: {timeout}s)")
+        result = execute_command(command, timeout=timeout)
         logger.info(f"📊 WPScan completed for {url}")
         return jsonify(result)
     except Exception as e:
@@ -11362,7 +11899,7 @@ def amass():
 
 @app.route("/api/tools/hashcat", methods=["POST"])
 def hashcat():
-    """Execute Hashcat for password cracking with enhanced logging"""
+    """Execute Hashcat for password cracking with enhanced logging and intelligent output parsing"""
     try:
         params = request.json
         hash_file = params.get("hash_file", "")
@@ -11371,6 +11908,10 @@ def hashcat():
         wordlist = params.get("wordlist", "/usr/share/wordlists/rockyou.txt")
         mask = params.get("mask", "")
         additional_args = params.get("additional_args", "")
+        
+        # 新增：是否返回解析後的結果
+        parse_output = params.get("parse_output", True)
+        outfile = params.get("outfile", "/tmp/hashcat.out")
 
         if not hash_file:
             logger.warning("🔐 Hashcat called without hash_file parameter")
@@ -11384,7 +11925,18 @@ def hashcat():
                 "error": "Hash type parameter is required"
             }), 400
 
-        command = f"hashcat -m {hash_type} -a {attack_mode} {hash_file}"
+        # 建構 Hashcat 命令（優化輸出和性能）
+        command = f"hashcat -m {hash_type} -a {attack_mode}"
+        
+        # 批次模式參數（關鍵！避免進度條和混亂輸出）
+        command += " --quiet"  # 靜默模式
+        command += " --potfile-disable"  # 禁用 pot 文件
+        command += f" --outfile={outfile}"  # 輸出到文件
+        command += " --outfile-format=2"  # plain:hash 格式
+        command += " --status"  # 顯示狀態
+        command += " --status-timer=1"  # 每秒更新
+        
+        command += f" {hash_file}"
 
         if attack_mode == "0" and wordlist:
             command += f" {wordlist}"
@@ -11394,10 +11946,76 @@ def hashcat():
         if additional_args:
             command += f" {additional_args}"
 
-        logger.info(f"🔐 Starting Hashcat attack: mode {attack_mode}")
+        logger.info(f"🔐 Starting Hashcat attack: mode {attack_mode}, type {hash_type}")
         result = execute_command(command)
+        
+        # 解析輸出（如果啟用）
+        if parse_output and result.get("success"):
+            try:
+                # 導入解析器（使用相對導入）
+                from tools.parsers.hashcat_parser import parse_hashcat_output
+                
+                # 解析輸出
+                parsed = parse_hashcat_output(
+                    result.get("stdout", ""),
+                    result.get("stderr", ""),
+                    result.get("return_code", 0),
+                    outfile=outfile
+                )
+                
+                # 建構標準化響應
+                standardized_response = {
+                    # 基本資訊
+                    "success": result["success"],
+                    "tool": "hashcat",
+                    "target": hash_file,
+                    "timestamp": datetime.now().isoformat(),
+                    "execution_time": result.get("execution_time", 0),
+                    
+                    # 結果摘要（前端友善）
+                    "summary": parsed["test_summary"],
+                    
+                    # 詳細發現
+                    "findings": parsed["findings"],
+                    
+                    # 技術細節
+                    "details": parsed.get("details", {}),
+                    
+                    # 元數據
+                    "metadata": {
+                        "parameters_used": {
+                            "hash_file": hash_file,
+                            "hash_type": hash_type,
+                            "attack_mode": attack_mode,
+                            "wordlist": wordlist if attack_mode == "0" else None,
+                            "mask": mask if attack_mode == "3" else None,
+                            "outfile": outfile
+                        },
+                        "warnings": parsed["warnings"],
+                        "recommendations": parsed["recommendations"]
+                    },
+                    
+                    # 原始輸出（可選，供進階用戶）
+                    "raw_output": {
+                        "stdout": result.get("stdout", ""),
+                        "stderr": result.get("stderr", ""),
+                        "return_code": result.get("return_code", 0),
+                        "available": True
+                    }
+                }
+                
+                logger.info(f"📊 Hashcat completed: {parsed['test_summary']['brief']}")
+                return jsonify(standardized_response)
+                
+            except Exception as parse_error:
+                logger.warning(f"⚠️ Failed to parse Hashcat output: {str(parse_error)}")
+                # 解析失敗時返回原始結果
+                result["parse_error"] = str(parse_error)
+                result["parsed"] = False
+        
         logger.info(f"📊 Hashcat attack completed")
         return jsonify(result)
+        
     except Exception as e:
         logger.error(f"💥 Error in hashcat endpoint: {str(e)}")
         return jsonify({
@@ -14436,6 +15054,7 @@ def dnsenum():
         dns_server = params.get("dns_server", "")
         wordlist = params.get("wordlist", "")
         additional_args = params.get("additional_args", "")
+        timeout = params.get("timeout", 600)  # 預設 10 分鐘（從 5 分鐘增加）
 
         if not domain:
             logger.warning("🌐 DNSenum called without domain parameter")
@@ -14450,12 +15069,16 @@ def dnsenum():
 
         if wordlist:
             command += f" --file {wordlist}"
+        
+        # 添加超時限制參數（如果 dnsenum 支援）
+        if "--timeout" not in additional_args:
+            command += " --threads 5"  # 限制執行緒數以避免過載
 
         if additional_args:
             command += f" {additional_args}"
 
-        logger.info(f"🔍 Starting DNSenum: {domain}")
-        result = execute_command(command)
+        logger.info(f"🔍 Starting DNSenum: {domain} (timeout: {timeout}s)")
+        result = execute_command(command, timeout=timeout)
         logger.info(f"📊 DNSenum completed for {domain}")
         return jsonify(result)
     except Exception as e:
@@ -17260,6 +17883,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the HexStrike AI API Server")
     parser.add_argument("--debug", action="store_true", help="Enable debug mode")
     parser.add_argument("--port", type=int, default=API_PORT, help=f"Port for the API server (default: {API_PORT})")
+    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host address to bind (default: 0.0.0.0)")
     args = parser.parse_args()
 
     if args.debug:
@@ -17286,4 +17910,4 @@ if __name__ == "__main__":
         if line.strip():
             logger.info(line)
 
-    app.run(host="0.0.0.0", port=API_PORT, debug=DEBUG_MODE)
+    app.run(host=args.host, port=args.port, debug=args.debug)
